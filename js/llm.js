@@ -8,7 +8,7 @@
 export const PROVIDERS = {
   gemini: {
     label: "Google Gemini (has a free tier)",
-    defaultModel: "gemini-2.5-flash",
+    defaultModel: "gemini-flash-latest",
     keyHint: "Starts with AIza…",
     keyUrl: "https://aistudio.google.com/apikey",
   },
@@ -47,6 +47,28 @@ function request(settings, prompt, stream, maxTokens, json) {
   });
 }
 
+// Gemini models that are tried in turn when one is busy (503), rate-limited (429)
+// or not available to this key (404). "gemini-flash-latest" always points to
+// Google's newest Flash model, so the app keeps working as models are retired.
+const GEMINI_BACKUPS = ["gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"];
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function send(settings, prompt, stream, maxTokens, json) {
+  const first = settings.model || PROVIDERS[settings.provider].defaultModel;
+  const models = settings.provider === "gemini" ? [first, ...GEMINI_BACKUPS.filter((m) => m !== first)] : [first];
+  let res;
+  for (const model of models) {
+    for (const wait of [0, 2000]) {
+      if (wait) await pause(wait);
+      res = await request({ ...settings, model }, prompt, stream, maxTokens, json);
+      if (res.ok) return res;
+      if (res.status === 404) break;                          // model not available: try the next one
+      if (![429, 500, 503].includes(res.status)) return res;   // a real error, such as a bad key
+    }
+  }
+  return res;
+}
+
 // Pulls the new text out of one streamed event, whichever provider sent it.
 function textFromEvent(provider, event) {
   if (provider === "anthropic") return event.type === "content_block_delta" && event.delta && event.delta.text ? event.delta.text : "";
@@ -65,6 +87,7 @@ async function explainError(res) {
   if (res.status === 401 || res.status === 403) return "The API key wasn't accepted. Check it in Settings.";
   if (res.status === 404) return "That model name wasn't found. Check the model in Settings.";
   if (res.status === 429) return "The AI provider's rate limit was reached. Wait a minute and try again.";
+  if (res.status === 503 || res.status === 500) return "The AI provider is very busy right now. Try again in a few minutes.";
   return `The AI provider returned an error (${res.status}). ${detail}`.trim();
 }
 
@@ -81,7 +104,7 @@ export async function complete(settings, prompt, { onText, maxTokens = 2500, jso
   if (!settings || !settings.apiKey) throw new Error("Add an AI key in Settings first.");
   const stream = typeof onText === "function";
   let res;
-  try { res = await request(settings, prompt, stream, maxTokens, json); }
+  try { res = await send(settings, prompt, stream, maxTokens, json); }
   catch (_) { throw new Error("Couldn't reach the AI provider. Check your internet connection."); }
   if (!res.ok) throw new Error(await explainError(res));
 
